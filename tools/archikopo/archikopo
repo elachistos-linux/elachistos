@@ -1,0 +1,23 @@
+#!/bin/sh
+conf=/etc/archikopo.conf
+case ${0##*/} in
+archikopo)
+	echo version 0.2
+	echo processes $(grep -c . $conf)
+	echo see config $conf ;;
+archikopo-add) echo "$*" >> $conf ;;
+archikopo-del)
+	grep -vxF -e "$*" -e "+$*" $conf > $conf.new
+	cat $conf.new > $conf
+	rm $conf.new ;;
+archikopo-help)
+	echo "archikopo (archikopoíisi) init
+archikopo          version processes and config path
+archikopo-add cmd  start cmd at boot
+archikopo-del cmd  dont start it anymore
+poweroff           turn off
+reboot             restart
+a line starting with + gets restarted when it exits" ;;
+poweroff) kill -USR1 1 ;;
+reboot) kill -USR2 1 ;;
+esac

@@ -1,0 +1,1 @@
+rootwait rw quiet dhash_entries=4096 ihash_entries=4096 thash_entries=1024 uhash_entries=256 mhash_entries=256 mphash_entries=256 sysctl.vm.percpu_pagelist_high_fraction=100000 sysctl.vm.min_free_kbytes=1024 sysctl.vm.watermark_scale_factor=1 usb-storage.delay_use=1 init=/bin/init i915.snb_ppgtt=0 awake=256M tcpmhash_entries=128

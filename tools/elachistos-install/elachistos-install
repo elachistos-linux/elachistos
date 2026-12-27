@@ -1,0 +1,557 @@
+#!/bin/sh
+
+version=0.1
+share=/share/elachistos-install
+src=/usr/src/linux
+kb=/opt/kbuild
+t=/mnt/target
+cfg=/tmp/kcfg
+log=/tmp/install.log
+steps=/tmp/install.steps
+fail=/tmp/install.fail
+tmp=/tmp/install.$$
+fs=$tmp/fs
+export TERM=${TERM:-linux}
+PATH=$PATH:$kb/bin
+
+d() {
+	dialog --backtitle "elachistos $version setup" --no-shadow "$@"
+}
+
+bye() {
+	clear
+	exit ${1:-0}
+}
+
+msg() {
+	d --msgbox "$1" ${2:-7} 60
+}
+
+welcome() {
+	d --aspect 5 --yesno "Welcome ! \n\nThis script will guide you throught the installation of elachistos.\n\nBefore starting the installation make sure you read every step carefully so your finished installation is usable. You will also need some advanced knowledge of configuring a linux kernel. If you fullfill these requirements then please continue, else abort the installation.\n\nAre you really sure you want to continue ? " 0 0 || bye
+}
+
+offline() {
+	d --aspect 5 --yesno "This is a completly offline installation and it will not show you how to configure network.\n\nSo you will configure everything and then elachistos copies the result to your chosen disk.\n\nFor your information this distro used 8mb of ram in a tty and 13mb of ram in a gui. On a well configured kernel on a thinkpad t520.\nThe default install will contain tcc and dietlibc to keep it minimalist.\n\nStart configuration now ? " 0 0 || bye
+}
+
+askjobs() {
+	j=$(($(grep -c ^processor /proc/cpuinfo) / 2))
+	[ $j -lt 1 ] && j=1
+	while :; do
+		d --inputbox "what are the job control flags will you use ?\n(recommended: use either half of the amount of ram or half of your cores) " 10 60 "-j$j" 2> $tmp/t || bye
+		jobs=$(cat $tmp/t)
+		[ -n "$jobs" ] && break
+	done
+}
+
+askports() {
+	ports=no
+	d --aspect 5 --yesno "Do you want to unpack all ports there are in /ports this will increase your installation size by $(cat $share/portsmb)mb\n(I recommend yes) " 0 0 && ports=yes
+}
+
+askkernel() {
+	kern=generic
+	d --yes-label " compile " --no-label " generic " --yesno "do you want a less optimized generic kernel should work on your hardware (its what the live usb uses)\nor do you want to compile your own kernel" 7 64 && kern=compile
+}
+
+livedisk() {
+	r=$(awk '$5 == "/" { print $3 }' /proc/self/mountinfo | tail -1)
+	l=$(readlink -f /sys/dev/block/$r)
+	[ -f ${l%/*}/dev ] && l=${l%/*}
+	echo ${l##*/}
+}
+
+gb() {
+	awk -v s=$1 'BEGIN { s /= 2048; if (s < 1024) printf "%dM", s; else printf "%.1fG", s / 1024 }'
+}
+
+askdisk() {
+	live=$(livedisk)
+	set --
+	for b in /sys/block/*; do
+		n=${b##*/}
+		case $n in loop*|ram*|zram*|sr*|fd*|md*|dm-*|$live) continue ;; esac
+		s=$(cat $b/size)
+		[ "$s" -gt 0 ] || continue
+		m=
+		[ -f $b/device/model ] && m=$(tr -s ' ' < $b/device/model | sed 's/^ //; s/ $//')
+		set -- "$@" $n "$(gb $s) ${m:-disk}" off
+	done
+	[ $# = 0 ] && error
+	while :; do
+		d --separate-output --checklist "what disk do you want to install elachistos to ?" 15 60 6 "$@" 2> $tmp/t || bye
+		[ $(grep -c . $tmp/t) = 1 ] && break
+	done
+	disk=$(cat $tmp/t)
+	case $disk in
+	*[0-9]) part=/dev/${disk}p ;;
+	*) part=/dev/$disk ;;
+	esac
+}
+
+askmanual() {
+	mode=auto
+	d --yes-label " yes " --no-label " no " --defaultno --yesno "do you want to configure your disk manually ?\n(cfdisk then you pick the filesystems and where they get mounted)" 7 64 && mode=manual
+}
+
+askrootfs() {
+	d --no-cancel --menu "what filesystem do you want for / ?" 10 60 2 \
+		ext4 "linux ext4 (journal)" \
+		ext2 "linux ext2 (no journal)" 2> $tmp/t
+	rootfs=$(cat $tmp/t)
+}
+
+askhome() {
+	size=0
+	d --yesno "do you want a separate /home partition ?" 5 60 || return 0
+	g=$(($(cat /sys/block/$disk/size) / 2097152))
+	r=$((g / 3))
+	[ $r -lt 8 ] && r=8
+	while :; do
+		d --inputbox "how big should / be in gb ?\nthe rest of the disk ($g gb) goes to /home" 10 60 $r 2> $tmp/t || { size=0; return 0; }
+		size=$(cat $tmp/t)
+		case $size in ''|*[!0-9]*) continue ;; esac
+		[ $size -ge 2 ] && [ $size -lt $((g - 1)) ] && break
+		msg "/ has to be between 2 and $((g - 2)) gb"
+	done
+}
+
+nodes() {
+	for p in /sys/block/$disk/$disk*; do
+		[ -b /dev/${p##*/} ] || mknod /dev/${p##*/} b $(tr : ' ' < $p/dev)
+	done
+}
+
+parts() {
+	nodes
+	for p in /sys/block/$disk/$disk*; do
+		[ -f $p/partition ] && echo /dev/${p##*/}
+	done
+}
+
+runcfdisk() {
+	msg "cfdisk runs on /dev/$disk now.\n\nyou need a gpt label. a vfat \"EFI System\" partition of 100mb or more for /boot/efi and a linux partition for /. swap if you want.\n\nwhen you are done pick Write then Quit." 12
+	clear
+	cfdisk /dev/$disk
+	nodes
+}
+
+entry() {
+	awk -v p=$1 '$1 == p' $fs
+}
+
+fstype() {
+	blkid $1 2> /dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p'
+}
+
+change() {
+	p=$1
+	d --menu "what filesystem do you want for $p ?" 13 60 5 \
+		ext4 "linux ext4 (journal)" \
+		ext2 "linux ext2 (no journal)" \
+		swap "linux swap" \
+		vfat "fat32 (only for /boot/efi)" \
+		none "dont use it" 2> $tmp/t || return 0
+	f=$(cat $tmp/t)
+	grep -v "^$p " $fs > $tmp/t
+	cat $tmp/t > $fs
+	case $f in
+	none) return 0 ;;
+	swap) m=swap ;;
+	*)
+		m=
+		[ $f = vfat ] && m=/boot/efi
+		[ $f != vfat ] && ! grep -q ' / ' $fs && m=/
+		d --inputbox "where do you want to mount $p ?\n(like / /boot/efi /home /var)" 10 60 $m 2> $tmp/t || return 0
+		m=$(cat $tmp/t)
+		case $m in ''|*' '*) msg "a mount point cant be empty or have spaces"; return 0 ;; esac
+		;;
+	esac
+	n=1
+	if [ "$m" != / ]; then
+		d --yesno "do you want to make a new filesystem on $p ?\neverything on it will be gone" 6 60 || n=0
+	fi
+	echo "$p $f $m $n" >> $fs
+}
+
+check() {
+	r=$(awk '$3 == "/" { print $1 }' $fs)
+	[ -n "$r" ] || { msg "you need a partition for /"; return 1; }
+	grep -q ' vfat /boot/efi ' $fs || { msg "you need a vfat partition for /boot/efi"; return 1; }
+	m=$(awk '$3 != "swap" { print $3 }' $fs | sort | uniq -d | head -1)
+	[ -z "$m" ] || { msg "$m is used twice"; return 1; }
+	m=$(awk '$3 !~ /^\// && $3 != "swap" { print $3 }' $fs | head -1)
+	[ -z "$m" ] || { msg "$m has to start with /"; return 1; }
+	m=$(awk '$2 == "vfat" && $3 != "/boot/efi" { print $3 }' $fs | head -1)
+	[ -z "$m" ] || { msg "vfat is only for /boot/efi not $m"; return 1; }
+	uuid=$(mkgpt -p /dev/$disk $(cat /sys/class/block/${r#/dev/}/partition) 2> /dev/null)
+	[ -n "$uuid" ] || { msg "/dev/$disk needs a gpt label. go back to cfdisk and pick gpt"; return 1; }
+}
+
+filesystems() {
+	: > $fs
+	runcfdisk
+	while :; do
+		set --
+		for p in $(parts); do
+			s=$(gb $(cat /sys/class/block/${p#/dev/}/size))
+			e=$(entry $p)
+			if [ -n "$e" ]; then
+				set -- "$@" ${p#/dev/} "$(echo "$e" | awk -v s=$s '{ printf "%-7s %-5s %s%s", s, $2, ($3 == "swap" ? "" : $3), ($4 == 1 ? " (new)" : "") }')"
+			else
+				f=$(fstype $p)
+				set -- "$@" ${p#/dev/} "$(printf '%-7s %-5s unused' $s ${f:--})"
+			fi
+		done
+		[ $# = 0 ] && { msg "/dev/$disk has no partitions"; runcfdisk; continue; }
+		d --ok-label " change " --extra-button --extra-label " cfdisk " --cancel-label " done " \
+			--menu "pick a partition to change" 16 70 8 "$@" 2> $tmp/t
+		case $? in
+		0) change /dev/$(cat $tmp/t) ;;
+		3) runcfdisk ;;
+		*) check && break ;;
+		esac
+	done
+}
+
+autofs() {
+	{
+		echo "${part}1 vfat /boot/efi 1"
+		echo "${part}2 $rootfs / 1"
+		[ $size -gt 0 ] && echo "${part}3 $rootfs /home 1"
+	} > $fs
+}
+
+askname() {
+	while :; do
+		d --inputbox "$1" 9 60 $2 2> $tmp/t || bye
+		name=$(cat $tmp/t)
+		case $name in
+		''|[!a-z]*|*[!a-z0-9-]*|*-) msg "only small letters numbers and - and it has to start with a letter"; continue ;;
+		esac
+		[ ${#name} -le 31 ] && break
+		msg "thats too long. 31 letters is the max"
+	done
+}
+
+askpass() {
+	while :; do
+		d --insecure --passwordbox "password for $1 ?" 8 60 2> $tmp/p1 || bye
+		[ -s $tmp/p1 ] || { msg "the password cant be empty"; continue; }
+		d --insecure --passwordbox "password for $1 again" 8 60 2> $tmp/p2 || bye
+		cmp -s $tmp/p1 $tmp/p2 && break
+		msg "the passwords are not the same. try again"
+	done
+	hash=$(mkpass < $tmp/p1)
+	rm -f $tmp/p1 $tmp/p2
+	[ -n "$hash" ] || error
+}
+
+askuser() {
+	askname "how should this computer be called ? (hostname)" elachistos
+	host=$name
+	askpass root
+	roothash=$hash
+	while :; do
+		askname "what should your user be called ?" elachistos
+		[ $name = elachistos ] && break
+		cat /etc/passwd /etc/group | grep -q "^$name:" || break
+		msg "$name is used by the system already"
+	done
+	user=$name
+	askpass $user
+	userhash=$hash
+}
+
+menuconfig() {
+	rm -rf $cfg
+	mkdir -p $cfg
+	cp $share/default.config $cfg/.config
+	clear
+	kmake O=$cfg menuconfig > /dev/tty 2> $log || error
+}
+
+sure() {
+	{
+		echo "this happens now:"
+		echo
+		[ $mode = auto ] && echo "wipe all of /dev/$disk"
+		sort -k 3,3 $fs | while read -r p f m n; do
+			if [ $f = swap ]; then
+				echo "swap on $p"
+			elif [ $n = 1 ]; then
+				echo "new $f on $p for $m"
+			else
+				echo "keep $p for $m"
+			fi
+		done
+		echo "user $user on $host"
+		echo
+		if [ $mode = auto ]; then
+			echo "everything on /dev/$disk is gone."
+		else
+			echo "everything on the new ones is gone."
+		fi
+		echo "continue ?"
+	} > $tmp/sure
+	d --yesno "$(cat $tmp/sure)" $(($(grep -c '' $tmp/sure) + 4)) 60 || bye
+}
+
+kmake() {
+	PATH=$kb/bin:$PATH make -C $src LLVM=1 HOSTCC=hostcc HOSTPKG_CONFIG=pkg-config "$@"
+}
+
+say() {
+	printf '%s\n' "$*" >&3
+	printf '%s\n' "$*" >> $log
+}
+
+run() {
+	m=$1
+	shift
+	echo "==> $m" >> $log
+	if "$@" >> $log 2>&1; then
+		say "$m.....OK"
+		echo "$m.....OK" >> $steps
+		return 0
+	fi
+	say "$m.....ERROR"
+	echo "$m.....ERROR" >> $steps
+	echo "$m" > $fail
+	return 1
+}
+
+unmount() {
+	awk -v t=$t '$2 == t || index($2, t "/") == 1 { print $2 }' /proc/mounts | sort -r | while read -r m; do
+		umount $m
+	done
+	awk '$2 == "swap" { print $1 }' $fs | while read -r p; do
+		swapoff $p 2> /dev/null
+	done
+	return 0
+}
+
+wipe() {
+	unmount
+	if [ $size -gt 0 ]; then
+		uuid=$(mkgpt /dev/$disk 256 $((size * 1024))) || return 1
+	else
+		uuid=$(mkgpt /dev/$disk 256) || return 1
+	fi
+	echo "root partuuid $uuid"
+	nodes
+}
+
+mkfs() {
+	case $2 in
+	vfat) mkfs.vfat -F 32 -n EFI $1 ;;
+	swap) mkswap $1 ;;
+	ext4) mke2fs -q -F -t ext4 -O ^orphan_file $1 ;;
+	*) mke2fs -q -F -t $2 $1 ;;
+	esac
+}
+
+mountall() {
+	unmount
+	sort -k 3,3 $fs | while read -r p f m n; do
+		[ $f = swap ] && continue
+		mkdir -p $t$m && mount -t $f $p $t$m || return 1
+	done
+}
+
+copysys() {
+	tar -x -z -p -f $share/img.tar.gz -C $t || return 1
+	chmod 600 $t/etc/shadow
+	chmod 1777 $t/tmp
+	for f in bin/swc-launch bin/doas; do
+		[ -f $t/$f ] && chmod 4755 $t/$f
+	done
+	[ -d $t/home/elachistos ] && chown -R 1000:1000 $t/home/elachistos
+	return 0
+}
+
+build() {
+	o=$t/tmp/kbuild
+	rm -rf $o
+	mkdir -p $o
+	cp $cfg/.config $o/.config
+	kmake O=$o olddefconfig > /dev/null || return 1
+	kmake O=$o $jobs bzImage 2>&1 | tr '\t' ' ' | tr -s ' ' | while read -r l; do
+		printf '%s\n' "$l" >> $log
+		printf '  %.60s\n' "$l" >&3
+	done
+	[ -f $o/arch/x86/boot/bzImage ]
+}
+
+putkernel() {
+	mkdir -p $t/boot/efi/elachistos &&
+		cp $1 $t/boot/efi/elachistos/vmlinuz &&
+		cp $1 $t/boot/vmlinuz &&
+		cp $2 $t/boot/config
+}
+
+limine() {
+	mkdir -p $t/boot/efi/EFI/BOOT $t/boot/efi/limine &&
+		cp $share/BOOTX64.EFI $t/boot/efi/EFI/BOOT/BOOTX64.EFI &&
+		printf 'timeout: 3\n\n/elachistos\n    protocol: linux\n    path: boot():/elachistos/vmlinuz\n    cmdline: root=PARTUUID=%s %s\n' $uuid "$(cat $share/cmdline)" > $t/boot/efi/limine/limine.conf
+}
+
+fstab() {
+	sort -k 3,3 $fs | while read -r p f m n; do
+		[ "$m" = / ] && continue
+		i=$(sed -n 's/^PARTUUID=//p' /sys/class/block/${p#/dev/}/uevent)
+		[ -n "$i" ] || { echo "no partuuid for $p" >&2; exit 1; }
+		[ $f = swap ] && m=none
+		printf 'PARTUUID=%s\t%s\t%s\tdefaults\t0 0\n' $i $m $f
+	done > $t/etc/fstab
+}
+
+users() {
+	for f in passwd group doas.conf; do
+		sed "s/elachistos/$user/g" $t/etc/$f > $tmp/p && cat $tmp/p > $t/etc/$f || return 1
+	done
+	awk -F: -v OFS=: -v u=$user -v r="$roothash" -v p="$userhash" '
+		$1 == "root" { $2 = r }
+		$1 == "elachistos" { $1 = u; $2 = p }
+		{ print }' $t/etc/shadow > $tmp/p && cat $tmp/p > $t/etc/shadow || return 1
+	rm -f $tmp/p
+	echo $host > $t/etc/hostname
+	h=$t/home/$user
+	if [ $user != elachistos ] && [ -d $t/home/elachistos ]; then
+		if [ -d $h ]; then
+			rmdir $t/home/elachistos 2> /dev/null
+		else
+			mv $t/home/elachistos $h || return 1
+		fi
+	fi
+	mkdir -p $h && chown 1000:1000 $h && [ -d $h ]
+}
+
+jobflags() {
+	grep -v '^export MAKEFLAGS=' $t/etc/profile > $tmp/p
+	echo "export MAKEFLAGS=\"$jobs\"" >> $tmp/p
+	cat $tmp/p > $t/etc/profile
+}
+
+unpack() {
+	for f in $t/ports/*/*/*.tar.gz; do
+		p=${f%/*}
+		s=$p/src
+		[ -f $s/.unpack ] && { rm -f $f; continue; }
+		printf '  %s\n' ${p##*/} >&3
+		rm -rf $s && mkdir -p $s && gzip -dc $f | tar -x -f - -C $s || return 1
+		[ -d $p/files ] && cp -R $p/files/. $s/
+		for x in $p/patch/*.patch; do
+			[ -f $x ] || continue
+			patch -d $s -p1 -s < $x || return 1
+		done
+		touch $s/.unpack
+		rm -f $f
+	done
+}
+
+cleanup() {
+	rm -rf $t/tmp/kbuild
+	sync
+	unmount
+}
+
+work() {
+	if [ $mode = auto ]; then
+		run "wiping /dev/$disk" wipe || return 1
+	fi
+	for l in $(awk '$4 == 1 { print $1 ":" $2 }' $fs); do
+		run "formatting ${l%:*} as ${l#*:}" mkfs ${l%:*} ${l#*:} || return 1
+	done
+	run "mounting the new system" mountall &&
+	run "copying elachistos" copysys &&
+	run "making user $user on $host" users &&
+	if [ $kern = compile ]; then
+		say "building the kernel (this takes a while)" &&
+		run "building the kernel" build &&
+		run "installing the kernel" putkernel $t/tmp/kbuild/arch/x86/boot/bzImage $t/tmp/kbuild/.config
+	else
+		run "installing the generic kernel" putkernel $share/vmlinuz $share/generic.config
+	fi &&
+	run "installing limine" limine &&
+	run "writing /etc/fstab" fstab &&
+	run "setting job flags to $jobs" jobflags &&
+	{ [ $ports = no ] || run "unpacking all ports" unpack; } &&
+	run "cleaning up" cleanup
+}
+
+install() {
+	: > $log
+	: > $steps
+	rm -f $fail
+	{ work 3>&1; } 2>&1 | d --title " Please wait " --progressbox 20 70
+	{
+		echo
+		if [ -f $fail ]; then
+			echo "INSTALL FAILED!"
+		else
+			echo "INSTALL COMPLETED SUCCESSFULLY!"
+		fi
+		echo
+		echo
+		echo "Log  ($log)"
+		echo "----------------------------------------------------------"
+		cat $steps
+	} | fold -s -w 64 > $tmp/final
+	d --exit-label OK --textbox $tmp/final 21 68
+	[ -f $fail ] && error
+}
+
+error() {
+	DIALOGRC=$share/error.rc dialog --backtitle "elachistos $version setup" --no-shadow \
+		--yes-label "Give up (reboot)" --no-label "keep going (go to a tty)" \
+		--yesno "!! ERROR !! \n\nSomething went wrong \n\nI probably dont know what went wrong either. If you know how to fix this then fix this either run the installer again or do it manually.\n\nWhat do you wanna Do ? " 14 66
+	if [ $? = 0 ]; then
+		clear
+		reboot
+		exit 1
+	fi
+	clear
+	echo "log: $log"
+	exit 1
+}
+
+finish() {
+	if d --yes-label Yes --no-label stay --aspect 5 --yesno "You succesfully installed elachistos\n\nHave \"fun\" now\n\nDo you want to reboot ?" 0 0; then
+		clear
+		reboot
+		exit 0
+	fi
+	bye
+}
+
+[ $(id -u) = 0 ] || { echo "elachistos-install: run me as root"; exit 1; }
+mkdir -p $tmp
+chmod 700 $tmp
+case $(tty) in
+/dev/tty[1-9]*)
+	x=$(sed 's/.*:\([0-9]*\)x\([0-9]*\).*/cols $((\1 \/ 8)) rows $((\2 \/ 16))/' /sys/class/graphics/fb0/modes)
+	eval stty $x ;;
+esac
+trap 'rm -rf $tmp' 0 1 2 15
+
+welcome
+offline
+askjobs
+askports
+askkernel
+askmanual
+askdisk
+if [ $mode = auto ]; then
+	askrootfs
+	askhome
+	autofs
+else
+	filesystems
+fi
+askuser
+[ $kern = compile ] && menuconfig
+sure
+install
+finish

@@ -1,0 +1,36 @@
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs shm /dev/shm
+mount -t tmpfs -o mode=0755 run /run
+mount -t tmpfs tmp /tmp
+
+while read dev dir type opts x; do
+	case $dev in
+	'' | '#'*) continue ;;
+	PARTUUID=*)
+		for i in 1 2 3 4 5; do
+			u=$(grep -lix $dev /sys/class/block/*/uevent) && break
+			sleep 1
+		done
+		u=${u%/uevent}
+		dev=/dev/${u##*/} ;;
+	esac
+	echo mounting $dev $dir
+	[ $type = swap ] && { swapon $dev; continue; }
+	[ $dir = / ] && continue
+	mkdir -p $dir
+	mount -t $type -o $opts $dev $dir
+done < /etc/fstab
+
+h=elachistos
+[ -s /etc/hostname ] && read h < /etc/hostname
+hostname $h
+read up x < /proc/uptime
+echo "
+booted in ${up}s
+welcome to the peak of minimalism
+"

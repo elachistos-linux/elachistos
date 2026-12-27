@@ -1,0 +1,13 @@
+#!/bin/sh
+r=${1:-/mnt}
+mount -B /dev $r/dev
+mount -B /tmp $r/tmp
+mount -B /run $r/run
+mount -t proc proc $r/proc
+mount -t sysfs sys $r/sys
+mount -t devpts devpts $r/dev/pts
+[ -d /sys/firmware/efi/efivars ] && mount -B /sys/firmware/efi/efivars $r/sys/firmware/efi/efivars
+PS1="(chroot) # " chroot $r /bin/sh
+for d in sys/firmware/efi/efivars dev/pts sys proc run tmp dev; do
+	umount $r/$d 2> /dev/null
+done

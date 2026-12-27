@@ -1,0 +1,10 @@
+#!/bin/sh
+export PATH=/bin
+sync
+while read dev dir x; do
+	[ $dir = / ] || list="$dir $list"
+done < /proc/mounts
+for d in $list; do
+	umount $d || umount -l $d
+done 2> /dev/null
+mount -o remount,ro /

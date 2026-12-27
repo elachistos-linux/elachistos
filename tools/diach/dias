@@ -1,0 +1,11 @@
+#!/bin/sh
+cmd=${0##*/}
+[ $cmd = dias-search ] && exec ls -d /ports/*/*$1*
+for p; do
+	cd /ports/*/$p || exit 1
+	case $cmd in
+	dias-install) [ -f /var/db/ports/$p ] || { make install && rm -f *.tar.gz; } ;;
+	dias-rebuild) make install ;;
+	dias-remove) make uninstall ;;
+	esac || exit 1
+done
